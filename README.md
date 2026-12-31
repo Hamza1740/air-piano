@@ -31,3 +31,7 @@ The video stays on your device.
 
 - Hand tracking: [MediaPipe](https://github.com/google-ai-edge/mediapipe), Apache License 2.0. See `vendor/mediapipe/LICENSE`.
 - Piano: [Salamander Grand Piano V3](https://archive.org/details/SalamanderGrandPianoV3) by Alexander Holm, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), shortened and compressed. See `samples/CREDITS.txt`.
+
+## License
+
+[MIT](LICENSE) for the code of this project. The hand tracking in `vendor/mediapipe` and the piano recordings in `samples` keep their own licenses, listed under Credits.
