@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- The page may only talk to its own server: no video can leave, and MediaPipe's usage logging is blocked. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src blob:; img-src data:; form-action 'none'">
+  <meta name="theme-color" content="#0d0a09">
+  <title>Air Piano</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main id="stage">
+    <video id="video" muted playsinline></video>
+    <canvas id="overlay" aria-hidden="true"></canvas>
+
+    <div id="top">
+      <p id="trouble" role="status"></p>
+      <div id="controls">
+        <fieldset id="piano" aria-label="Piano">
+          <label><input id="free" type="radio" name="piano" autocomplete="off" checked>Free play</label>
+          <label><input id="full" type="radio" name="piano" autocomplete="off">Full piano</label>
+        </fieldset>
+        <label>
+          Sensitivity
+          <input id="sensitivity" type="range" min="1" max="10" step="1" value="5">
+          <output id="sensitivity-value" for="sensitivity">5</output>
+        </label>
+      </div>
+    </div>
+
+    <section id="panel">
+      <h1>Air Piano</h1>
+      <p class="lead">Tap your fingers in the air. The notes of a hand always fit together. Hold a finger down and sweep your hand sideways to run across the notes. Move your hand left or right for lower or higher notes, and raise it for the black keys.</p>
+      <p>Use the laptop’s speakers or headphones with a cable. Bluetooth makes the sound late.</p>
+      <p>Sit about 60 cm (2 feet) from the camera, and keep each whole hand in the picture, palm included.</p>
+      <p>Lifting a finger and putting it back down also plays a note. If notes play by themselves, sit closer or lower the sensitivity.</p>
+      <p id="message" role="status"></p>
+      <button id="start" type="button">Start</button>
+      <p class="note">Uses your camera. The video stays on this device.</p>
+      <p class="credit">Piano: <a href="https://archive.org/details/SalamanderGrandPianoV3">Salamander Grand Piano V3</a> by Alexander Holm, <a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a>, shortened and compressed.</p>
+    </section>
+  </main>
+  <script type="module" src="main.js"></script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+{
+  "name": "air-piano",
+  "description": "Run `npm start`, then open http://localhost:8000 in Chrome. vendor/mediapipe holds @mediapipe/tasks-vision 1.5.0 and the hand_landmarker float16/1 model.",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "python3 -m http.server 8000 --bind 127.0.0.1",
+    "test": "node --test"
+  }
+}

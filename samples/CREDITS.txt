@@ -1,0 +1,11 @@
+Piano: Salamander Grand Piano V3 by Alexander Holm, CC BY 3.0, shortened and compressed.
+
+Source:  https://archive.org/details/SalamanderGrandPianoV3
+Licence: https://creativecommons.org/licenses/by/3.0/
+
+18 notes, every third semitone from F#2 (42) to A6 (93), at two touches: "soft" is the original level v5 and "hard"
+is v12. File names are MIDI note numbers.
+
+What was changed: each recording is cut to start 1 ms before its sound reaches -30 dB, and to 4.8 s; it fades out
+from 1.5 s on; the notes up to C5 are up to 7 dB louder after 1.2 s, so that they ring longer; saved as Opus, 96 kbit/s,
+stereo. The levels of the recordings to each other are as in the original.
