@@ -2,7 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { randomSource, smooth } from './simulation.js';
-import { Calm, Light, colourOf, DIM } from '../light.js';
+import { Calm, Light, colourOf, DIM, waitingHands } from '../light.js';
+
+// Halos are images that light.js draws for itself.
+const blank = { getContext: () => new Proxy({}, { get: (target, name) => target[name] ?? (() => ({ addColorStop() {} })) }) };
+Object.assign(globalThis, { document: { createElement: () => blank }, Path2D: class { moveTo() {} lineTo() {} quadraticCurveTo() {} } });
 
 const luminance = (rgb) => rgb
   .map((c) => (c / 255 <= 0.04045 ? c / 255 / 12.92 : ((c / 255 + 0.055) / 1.055) ** 2.4))
@@ -23,6 +27,32 @@ test('R22 notes get brighter with pitch, and stand out from a dimmed white wall'
     assert.ok(contrast(colour, wall) >= 3, `${i}: ${contrast(colour, wall)}`);
     if (i) assert.ok(luminance(colour) > luminance(colourOf((i - 1) / 51)), `${i} is brighter`);
   }
+});
+
+test('R19 a swipe brightens where each key sounds, also when it crosses several in one frame', () => {
+  const lights = [], pen = new Proxy({ canvas: {} }, { get: (target, name) => target[name] ?? ((...args) => {
+    if (name === 'drawImage' && args[0] === blank) lights.push(Math.round(args[1] + args[3] / 2));
+    return { addColorStop() {} };
+  }) });
+  const light = new Light({ getContext: () => pen }, { getContext: () => pen }), key = { midi: 60, name: 'C4', black: false, pitch: 0.4 };
+  light.resize(1280, 720, 1);
+  light.press({ finger: 'a', key, tip: { x: 100, y: 400 }, size: 150, strength: 0.5, now: 0 });
+  for (const left of [3, 2, 1]) light.slide({ finger: 'a', key, tip: { x: 280, y: 400 }, left, now: 33 });
+  light.draw([], 33, false);
+  assert.deepEqual([...new Set(lights)].sort((a, b) => a - b), [100, 160, 220, 280]);
+});
+
+test('R26 the soft lights are ready images, so that the graphics card makes no gradient for each', () => {
+  let round = 0, images = 0;
+  const pen = new Proxy({ canvas: {} }, { get: (target, name) => target[name] ?? ((...args) => {
+    if (name === 'createRadialGradient') round++;
+    if (name === 'drawImage' && args[0] === blank) images++;
+    return { addColorStop() {} };
+  }) });
+  const light = new Light({ getContext: () => pen }, { getContext: () => pen });
+  light.resize(1280, 720, 1);
+  light.draw(waitingHands(1280, 720, 0), 0, false);
+  assert.deepEqual([round, images], [0, 10]);
 });
 
 test('R21 a short tap leaves an upright spark without a line', () => {

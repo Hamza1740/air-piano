@@ -10,13 +10,20 @@ const TIPS = [4, 8, 12, 16, 20];
 
 const WINDOW_MS = 200; // the drop must happen within this time
 const LOST_MS = 250; // an unseen hand is forgotten, and its notes released, after this
+const SWEPT_LOST_MS = 350; // the same for a hand that was sweeping: motion blur can hide it for a while
 const SETTLE_MS = 100; // no taps this soon after a hand appears or tracking breaks
 const MAX_JUMP = 2; // hand sizes a palm may move between frames and still be the same hand: a fast shift, one frame lost
-const SAME_HAND = 0.35; // two detections closer than this (hand sizes) are one hand
+const SAME_HAND = 0.35; // two detections closer than this (hand sizes) are one hand,
+const TWO_HANDS = 0.2; // unless there were two a frame ago, and their points are further apart than this on average (test "a swipe that ends over the other hand")
 const MAX_MISFIT = 0.2; // palm shape change (hand sizes) that means the landmarks flipped
 const RELEASE = 0.65; // lift needed to release, as a share of the tap threshold
 const HELD_MS = 150; // a finger that has been down for longer floats up a little, as in a swipe,
-const HELD_RELEASE = 0.5; // and is released only when it has risen by this share of how far it went below its resting place
+const HELD_RELEASE = 0.5; // and is released only when it has risen by this share of how far it went below its resting place,
+const SETS_OFF = 2 / 1000; // or whose hand moves sideways faster than this, in hand sizes per ms: blur makes it seem to rise,
+const SWEPT_RELEASE = 0.7; // or by this share while its hand sweeps
+const RISING = 0.05; // hand sizes that a finger has risen when it may be lifting,
+const STILL_RISING = 0.03; // if it rose by this much since the last frame
+const PUT_BACK_MS = 600; // a finger that is this long after its tap back where it rested is let go (test "a finger that is put back")
 const START_SUPPORT = 0.7; // share of the threshold that a frame next to the start must confirm
 const SUPPORT = 0.3; // the same for the frame before the end
 const STILL_DOWN = 0.5; // the same for the frame after the end, of a tap that fell between two frames
@@ -24,12 +31,13 @@ const COUPLING = 0.65; // a finger dragged along by another drops less than this
 const DRAG_LAG_MS = 95; // a drop that starts this long after another finger's is not dragged along by it
 const MAX_GAP_MS = 100; // a hand unseen for less than this, about one frame, can still tap
 const LEVEL = 0.05; // hand sizes below its highest point at which a finger still counts as not yet moving
-const LATE_DRAG_MS = 150; // the same for the drop of a finger that has played, judged by its full depth
+const LATE_DRAG_MS = 150; // the same for the drop of a finger that has played, judged by its full depth (test "a neighbour that follows")
 const REST_MS = 2500; // a place where a finger rested is remembered this long
+const FRESH_REST_MS = 800; // but how deep a tap went is judged only by a rest this recent: a finger let go while still down rests too low
 const REST_FRAMES = 4; // consecutive frames that make a rest
 const STILL = 0.08; // hand sizes a resting finger may move
 const SETTLING_MS = 500; // after a finger has played, the others of its hand may be settling
-const BELOW_REST = 0.1; // hand sizes below its resting place that a finger must then go to play
+const BELOW_REST = 0.1; // hand sizes below its resting place that a finger must then go to play, or stay to be down
 
 /**
  * Drop needed for a tap, in hand sizes: 0.4 at sensitivity 1, 0.22 at 5, 0.155 at 10. The steps are
@@ -39,6 +47,9 @@ export const thresholdFor = (sensitivity) =>
   0.4 * 0.25 ** ((Math.min(sensitivity, 5) - 1) / 9) * 0.936 ** Math.max(0, sensitivity - 5);
 
 const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const mean = (values) => values.reduce((sum, value) => sum + value, 0) / values.length;
+/** How far apart two frames of a hand are, by all their points: the centres of two hands that meet say too little. */
+const apart = (a, b) => mean(a.points.map((p, i) => distance(p, b.points[i])));
 
 function describe(landmarks, t) {
   const palm = PALM.map((i) => landmarks[i]);
@@ -90,10 +101,11 @@ function startOf(history, drops, now, f) {
 /**
  * Lowest height at which fingertip `f` rested lately before it was raised to `start`, carried along with the
  * hand, or undefined. A finger that has just played is on its way back up, and gets no rest there.
+ * Rests before `since` do not count.
  */
-function restOf(track, now, f, start) {
+function restOf(track, now, f, start, since = -Infinity) {
   const heights = track.trail
-    .filter((past) => past.t >= track.armedAt[f] + SETTLE_MS && past.t <= start.t)
+    .filter((past) => past.t >= Math.max(since, track.armedAt[f] + SETTLE_MS) && past.t <= start.t)
     .map((past) => now.centre.y + past.tips[f].y - past.centre.y);
   let lowest;
   for (let end = REST_FRAMES; end <= heights.length; end++) {
@@ -123,32 +135,36 @@ export class TapDetector {
    * @param t milliseconds, increasing
    * @returns {{events: {type: 'down'|'up', finger: string, began?: number, speed?: number}[],
    *            hands: {id: number, centre: {x: number, y: number}, size: number, points: {x: number, y: number}[],
-   *                    tips: {finger: string, x: number, y: number, down: boolean}[]}[]}}
+   *                    tips: {finger: string, x: number, y: number, down: boolean, rising: boolean}[]}[]}}
    * A 'down' event says when the downstroke began, and its highest speed so far in hand sizes per second.
+   * `rising` says that a finger which is down may be about to lift.
    * A finger is `hand id:0` for the thumb to `hand id:4` for the little finger.
    */
   update(hands, t) {
     const events = [];
     this.#tracks = this.#tracks.filter((track) => {
-      if (t - track.last.t <= LOST_MS) return true;
+      if (t - track.last.t <= (track.reach > 0 ? SWEPT_LOST_MS : LOST_MS)) return true;
       this.#releaseAll(track, events);
       return false;
     });
 
+    const wereTwo = this.#tracks.filter((track) => track.last.t === this.#lastT).length === 2;
     const frames = [];
     for (const landmarks of hands) {
       const frame = describe(landmarks, t);
       if (!(frame.size > 0)) continue;
-      if (frames.some((other) => distance(other.centre, frame.centre) < SAME_HAND * frame.size)) continue;
+      const isSame = (other) => distance(other.centre, frame.centre) < SAME_HAND * frame.size
+        && !(wereTwo && apart(other, frame) >= TWO_HANDS * frame.size);
+      if (frames.some(isSame)) continue;
       frames.push(frame);
     }
 
     // Hands are followed by position: the model's order and left/right labels can swap.
     const pairs = this.#tracks
       .flatMap((track) => frames.map((frame) => ({
-        track, frame, gap: distance(track.last.centre, frame.centre) / frame.size,
+        track, frame, gap: apart(track.last, frame),
       })))
-      .filter(({ gap }) => gap < MAX_JUMP)
+      .filter(({ track: { last, reach }, frame }) => distance(last.centre, frame.centre) < MAX_JUMP * frame.size + reach * (t - last.t))
       .sort((a, b) => a.gap - b.gap);
     const matched = new Map();
     for (const { track, frame } of pairs) {
@@ -169,10 +185,24 @@ export class TapDetector {
           depths: TIPS.map(() => 0), // how deep each finger that is down went, from its resting place if that is known
           armedAt: TIPS.map(() => t + SETTLE_MS),
           anchors: TIPS.map(() => null),
+          rests: TIPS.map(() => undefined), // where each finger that is down rested before its tap, below the hand's centre
+          risen: TIPS.map(() => 0), // how far each finger that is down is above its lowest point, in hand sizes,
+          rising: TIPS.map(() => false), // and whether it may be lifting
+          lifting: TIPS.map(() => false), // and whether it had risen enough to be let go in the last frame
+          metAt: t, // when the hand was last there, also in a picture that bent it
+          sweeping: false,
+          swiping: false,
+          fast: false,
+          reach: 0,
         };
         this.#tracks.push(track);
       } else {
         const continuous = isContinuous(track.last, frame);
+        // A blurred picture of a sweeping hand bends it. It counts as unseen, so the sweep goes on if the next ones are right.
+        if (!continuous && track.sweeping && track.anchors.some(Boolean)) {
+          track.metAt = t;
+          continue;
+        }
         if (!continuous) this.#releaseAll(track, events);
         // Motion that was not seen is never read as a tap, except across one lost frame.
         const unseen = track.last.t !== this.#lastT && t - track.last.t >= MAX_GAP_MS;
@@ -185,12 +215,23 @@ export class TapDetector {
       }
       this.#judge(track, frame, events);
       track.last = frame;
+      track.metAt = t;
       const { centre, size, points } = frame;
-      const tips = frame.tips.map(({ x, y }, f) => ({ finger: `${track.id}:${f}`, x, y, down: track.anchors[f] !== null }));
+      const tips = frame.tips.map(({ x, y }, f) => ({ finger: `${track.id}:${f}`, x, y, down: track.anchors[f] !== null, rising: track.rising[f] }));
       seen.push({ id: track.id, centre, size, points, tips });
     }
     this.#lastT = t;
     return { events, hands: seen };
+  }
+
+  /**
+   * Says how the hand `id` moves with a finger down, until the next frame. While it is `sweeping`, also as it turns, its
+   * fingers may float up further. While it is `swiping`, on its way along the keys, none counts as put back. While it
+   * sweeps `fast`, no other finger goes down. A hand that moves quickly has a `reach`, the way it can go unseen, in px
+   * per ms.
+   */
+  moves(id, { sweeping, swiping, fast, reach }) {
+    Object.assign(this.#tracks.find((track) => track.id === id), { sweeping, swiping, fast, reach });
   }
 
   #judge(track, frame, events) {
@@ -218,12 +259,22 @@ export class TapDetector {
       const anchor = track.anchors[f]; // the lowest frame since the tap
       if (anchor) {
         const drop = dropOf(fitPalm(anchor, frame), anchor, frame, f);
-        const held = t - track.playedAt[f] >= HELD_MS;
+        const setsOff = Math.abs(frame.centre.x - track.last.centre.x) > SETS_OFF * frame.size * (t - track.last.t);
+        const held = t - track.playedAt[f] >= HELD_MS || track.reach > 0 || setsOff;
+        const share = track.sweeping ? SWEPT_RELEASE : held ? HELD_RELEASE : 0;
+        track.rising[f] = -drop > RISING && -drop > track.risen[f] + STILL_RISING;
+        track.risen[f] = Math.max(0, -drop);
         if (drop > 0) {
           track.anchors[f] = frame;
           track.depths[f] += drop;
-        } else if (-drop >= Math.max(RELEASE * this.threshold, held ? HELD_RELEASE * track.depths[f] : 0)) {
+        }
+        const lifts = -drop >= Math.max(RELEASE * this.threshold, share * track.depths[f]);
+        // The model bends a hand that sweeps for a frame, so the next frame must confirm a lift.
+        const doubted = lifts && track.sweeping && !track.lifting[f] && track.metAt === this.#lastT;
+        track.lifting[f] = lifts;
+        if ((lifts && !doubted) || this.#isPutBack(track, frame, f)) {
           track.anchors[f] = null;
+          track.rising[f] = false;
           track.armedAt[f] = t;
           events.push({ type: 'up', finger });
         }
@@ -246,7 +297,7 @@ export class TapDetector {
         && drop[f] + lifted >= COUPLING * strongest[i]
         && Math.max(drops[i - 1][f], drops[i + 1][f]) + lifted >= START_SUPPORT * this.threshold
         && drop[f] >= STILL_DOWN * this.threshold);
-      if (!tapped && !quick) return;
+      if ((!tapped && !quick) || track.fast) return; // in a sweep a bent hand looks like a tap of the thumb
       const lowest = quick ? track.last : frame;
       const history = quick ? track.history.slice(0, -1) : track.history;
       const fallen = history.map((_, i) => drops[i][f] + (quick ? lifted : 0)); // from each frame to the lowest
@@ -269,8 +320,11 @@ export class TapDetector {
 
       track.anchors[f] = lowest;
       track.playedAt[f] = t;
+      track.lifting[f] = false;
       // A finger lifted before its tap comes back only as far as it rested: the lift does not count.
-      const rest = restOf(track, lowest, f, start);
+      const rest = restOf(track, lowest, f, start, start.t - FRESH_REST_MS);
+      track.rests[f] = rest === undefined ? undefined : rest - lowest.centre.y;
+      track.risen[f] = 0;
       track.depths[f] = rest === undefined ? depth : Math.min(depth, (lowest.tips[f].y - rest) / lowest.size);
       track.strokes.push({ f, from: track.history[began], depth: 0 });
       const speed = Math.max(...own.map((drop, i) =>
@@ -285,10 +339,18 @@ export class TapDetector {
     while (track.history.length > 1 && t - track.history[1].t > WINDOW_MS) track.history.shift();
   }
 
+  /** Whether finger `f`, which is down, lies where it rested before it was lifted for its tap. */
+  #isPutBack({ playedAt, rests, trail, swiping, reach }, frame, f) {
+    if (rests[f] === undefined || swiping || reach > 0 || frame.t - playedAt[f] < PUT_BACK_MS || trail.length < REST_FRAMES - 1) return false;
+    const lately = [...trail.slice(1 - REST_FRAMES), frame];
+    return mean(lately.map(({ tips, centre }) => tips[f].y - centre.y)) - rests[f] < BELOW_REST * frame.size;
+  }
+
   #releaseAll(track, events) {
     track.anchors.forEach((anchor, f) => {
       if (anchor) events.push({ type: 'up', finger: `${track.id}:${f}` });
     });
     track.anchors.fill(null);
+    track.rising.fill(false);
   }
 }

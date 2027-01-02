@@ -2,10 +2,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { FingerKeys } from '../keyboard.js';
-import { FIVE, SEED, STAGE, STEP, between, freeName, middleOf, pick, randomSource, run, smooth, tapShape, wristFor } from './simulation.js';
+import { FIVE, SEED, STAGE, STEP, between, freeName, middleOf, notesOf, pick, randomSource, run, smooth, tapShape, wristFor } from './simulation.js';
 
 const STEP_PX = STEP * STAGE.width;
-const notesOf = (events) => events.filter((e) => e.type === 'down' || e.type === 'slide');
 
 test('R29 free play: every position plays its five notes, in both rows', () => {
   const heard = new Map();
@@ -35,10 +34,10 @@ test('R29 free play is what a page gets that asks for nothing, and the switch ho
   assert.match(name(30), /[FB]/);
 });
 
-/** One hand that taps, swipes, shifts and raises itself at random for 20 s. */
-function improvise(random, home) {
+/** One hand that taps, swipes, shifts and raises itself at random for 20 s. If it `leaves`, it goes away once while raised. */
+function improvise(random, home, leaves) {
   const moves = [], taps = [], rows = [];
-  let place = home, raised = false, t = 900;
+  let place = home, raised = false, t = 900, away;
   while (t < 19_000) {
     const what = pick(random, ['tap', 'tap', 'tap', 'chord', 'swipe', 'shift', 'row']);
     const by = pick(random, [-3, -2, -1, 1, 2, 3]), to = Math.abs(place + by - home) > 3 ? -by : by;
@@ -49,6 +48,12 @@ function improvise(random, home) {
       rows.push({ at: t, from: raised });
       raised = !raised;
       t += 900;
+      if (raised && leaves && !away) {
+        away = { from: t, to: t + between(random, 1200, 4000) };
+        rows.push({ at: t + 300, from: raised }); // it comes back at the height of the white keys
+        raised = false;
+        t = away.to + 600;
+      }
     } else {
       const start = what === 'swipe' ? t + 300 : t, ms = between(random, 90, 140) * Math.abs(to) + 100;
       if (what === 'swipe') taps.push({ f: pick(random, FIVE), from: t, to: start + ms + 200 });
@@ -59,6 +64,7 @@ function improvise(random, home) {
   }
   return {
     rows,
+    seen: (at) => !(at > away?.from && at < away.to),
     centre: (at) => ({
       x: middleOf(home) + STEP_PX * moves.reduce((sum, { start, ms, to }) => sum + to * smooth((at - start) / ms), 0),
       y: 480 - 105 * rows.reduce((sum, { at: start, from }) => sum + (from ? -1 : 1) * smooth((at - start) / 250), 0),
@@ -76,11 +82,11 @@ test('R29 two hands that do anything play only notes that fit, each in its own r
   const random = randomSource(SEED), heard = { white: new Set(), black: new Set() };
   let notes = 0, slides = 0, apart = 0;
   for (let trial = 0; trial < 1000; trial++) {
-    const players = [improvise(random, 4), improvise(random, 13)];
+    const players = [improvise(random, 4, trial % 4 === 0), improvise(random, 13)];
     const sides = new Map(); // tracker's hand number -> player
     const events = run({
       random, ms: 20_000, piano: 'free',
-      hands: players.map(({ centre, drops }) => ({ wrist: wristFor(centre), drops })),
+      hands: players.map(({ centre, drops, seen }) => ({ wrist: wristFor(centre), drops, seen })),
       onFrame: (at, hands) => { for (const { id, centre } of hands) if (!sides.has(id)) sides.set(id, players[Number(centre.x > 640)]); },
     });
     for (const event of notesOf(events)) {

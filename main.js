@@ -1,5 +1,5 @@
 import { thresholdFor } from './taps.js';
-import { FingerKeys, NOTES, frequencyOf } from './keyboard.js';
+import { FingerKeys, KEY_GAP_MS, NOTES, frequencyOf } from './keyboard.js';
 import { Synth, strengthOf } from './synth.js';
 import { Calm, Light, waitingHands } from './light.js';
 import { TrackingWatch } from './watch.js';
@@ -9,6 +9,9 @@ const LOAD_LIMIT_MS = 30_000;
 const CONTROLS_MS = 3000; // the controls fade this long after the start or the last mouse movement
 const SLOW_OUTPUT_MS = 100; // headphones without a cable take longer than this
 const NOTICE_MS = 6000;
+const ANSWER_LIMIT_MS = 3000; // a tracker that has a picture for longer than this hangs,
+const FIRST_ANSWER_LIMIT_MS = 10_000; // but the first one takes a while
+const SWEPT_S = 0.35; // in free play a key that a swipe has left fades with this time constant, like a string let go gently
 const $ = (id) => document.getElementById(id);
 const stage = $('stage'), video = $('video'), light = new Light($('overlay'), document.createElement('canvas'));
 const panel = $('panel'), message = $('message'), startButton = $('start'), slider = $('sensitivity');
@@ -17,14 +20,16 @@ const trouble = $('trouble'), free = $('free');
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)'); // may change while the page is open
 const fingerKeys = new FingerKeys(), calm = new Calm();
 const watch = new TrackingWatch();
-// What plays: {note, place, raised}, with the place and the row of the hand that struck it.
+// What plays: {note, place, raised, at}, with the place and the row of the hand that struck it, and when by the sound's clock.
 const held = new Map(); // by finger
 const ringing = new Map(); // by note: in free play a note rings on after the lift, as with the pedal down
 const rows = new Map(); // place of a hand -> whether it is raised
 let audio, synth, tracker, stream;
 let waiting = 0;
-let picture; // the newest camera picture that the tracker has not seen: {picture, now}
-let tracking = false; // whether the tracker is busy with an earlier one
+let picture; // the newest camera picture that the tracker has not seen: {picture, now, arrived}
+let tracking = false; // whether the tracker is busy with an earlier one,
+let arrivedAt = 0, deadline = 0; // when that arrived, and when the tracker must be done with it
+let answered = false; // whether this tracker has given an answer yet
 let watchTimer, controlsTimer;
 let notice = ''; // something to know once, for a while
 
@@ -79,18 +84,16 @@ async function loadTracker() {
     clearTimeout(timer);
     URL.revokeObjectURL(script);
   }
+  worker.onerror = trackerStopped;
   worker.onmessage = ({ data }) => {
+    if (data.failed) return trackerStopped();
+    const took = performance.now() - arrivedAt;
     tracking = false;
-    if (data.failed) {
-      worker.terminate();
-      tracker = undefined;
-      stop('Hand tracking stopped working. Try again.');
-      return;
-    }
+    answered = true;
     try {
       if (stream) {
         track(); // before the drawing, so that the model never waits for it
-        onTracked(data);
+        onTracked(data, took);
       }
     } finally {
       data.picture.close(); // the camera stops when its pictures do not come back
@@ -99,11 +102,15 @@ async function loadTracker() {
   return worker;
 }
 
+function trackerStopped() {
+  stop('Hand tracking stopped working. Try again.');
+}
+
 async function start() {
   startButton.disabled = true;
   let opened;
   try {
-    audio ??= new AudioContext({ latencyHint: 'interactive' });
+    audio ??= new AudioContext({ latencyHint: 0 });
     audio.resume();
     say('Waiting for the camera…');
     await openCamera();
@@ -122,7 +129,10 @@ async function start() {
     wakeControls();
     watch.start(performance.now());
     watchTimer = setInterval(showTrouble, 250);
-    watchCamera(stream);
+    watchCamera(stream).catch((error) => {
+      console.error(error);
+      if (stream === opened) stop('The camera\u2019s pictures could not be read. Try again, or use Chrome.');
+    });
     setTimeout(checkOutput, 1000);
   } catch (error) {
     if (!(error instanceof UserError)) console.error(error);
@@ -132,6 +142,9 @@ async function start() {
 }
 
 function stop(reason) {
+  tracker?.terminate(); // it may be busy, or hang, and the next start must not wait for it
+  tracker = undefined;
+  tracking = answered = false;
   picture?.picture.close();
   picture = undefined;
   clearInterval(watchTimer);
@@ -175,11 +188,13 @@ function say(text, isError = false) {
 
 /** Says why playing cannot work, for as long as that is so. */
 function showTrouble() {
-  const { noHand, slow, low } = watch.problems(performance.now());
+  if (tracking && !document.hidden && performance.now() > deadline) return trackerStopped();
+  const { noHand, slow, low, late } = watch.problems(performance.now());
   const text = [
     noHand && 'No hand seen. Show your whole hand, palm included. If it is close to the camera, move back.',
     slow && 'Tracking is too slow to play reliably. Add more light, close other programs, or turn on graphics acceleration in the browser settings.',
     low && 'Your wrists are below the picture. Raise your hands, or tilt the screen back.',
+    late && 'The sound comes a little late. Close other programs, and plug the laptop in if it runs on battery.',
     notice,
   ].filter(Boolean).join(' ');
   if (trouble.textContent !== text) trouble.textContent = text;
@@ -197,6 +212,7 @@ function checkOutput() {
  * passes them on only when the screen is painted, which is 13 ms later on average.
  */
 async function watchCamera(camera) {
+  if (!globalThis.MediaStreamTrackProcessor) return watchVideo(camera);
   const pictures = new MediaStreamTrackProcessor({ track: camera.getVideoTracks()[0], maxBufferSize: 1 }).readable.getReader();
   let began; // when the page's clock and the camera's clock were at 0 together
   for (;;) {
@@ -207,22 +223,41 @@ async function watchCamera(camera) {
       return;
     }
     began ??= performance.now() - value.timestamp / 1000;
-    picture?.picture.close();
-    picture = { picture: value, now: began + value.timestamp / 1000 };
-    track();
+    take(value, began + value.timestamp / 1000);
   }
+}
+
+/** The same through the <video>, for browsers that do not give a page the camera's own pictures, such as Firefox. */
+function watchVideo(camera) {
+  video.requestVideoFrameCallback((now) => {
+    if (stream !== camera) return;
+    take(new VideoFrame(video), now);
+    watchVideo(camera);
+  });
+}
+
+function take(newest, now) {
+  picture?.picture.close();
+  picture = { picture: newest, now, arrived: performance.now() };
+  track();
+}
+
+function setDeadline() {
+  deadline = performance.now() + (answered ? ANSWER_LIMIT_MS : FIRST_ANSWER_LIMIT_MS);
 }
 
 function track() {
   if (tracking || !picture) return;
-  const next = picture;
+  const { arrived, ...next } = picture;
   picture = undefined;
   tracking = true;
+  arrivedAt = arrived;
+  setDeadline();
   tracker.postMessage(next, [next.picture]);
 }
 
-function onTracked({ now, landmarks, picture }) {
-  watch.frame(performance.now(), landmarks.length > 0, landmarks.some(([wrist]) => wrist.y > 1));
+function onTracked({ now, landmarks, picture }, took) {
+  watch.frame(performance.now(), landmarks.length > 0, landmarks.some(([wrist]) => wrist.y > 1), took);
   const { events, hands } = fingerKeys.read({
     landmarks,
     video: { width: picture.displayWidth, height: picture.displayHeight },
@@ -230,34 +265,41 @@ function onTracked({ now, landmarks, picture }) {
     t: now,
   });
   // Sound first: nothing is drawn before every note of this frame has started.
-  for (const { place, raised } of hands) turn(place, raised);
+  for (const hand of hands) turn(hand, hands);
   for (const event of events) {
     if (event.type === 'up') lift(event.finger);
     else strike(event);
   }
   const drawn = calm.smooth(hands, now);
-  for (const event of events) show(event, drawn, now);
+  events.forEach((event, i) => show(event, events.slice(i), drawn, now));
   light.draw(drawn, now, reducedMotion.matches, picture);
 }
 
-/** The hand at `place` is in the white or the raised row. What it left ringing in the other row fades: the rows clash. */
-function turn(place, raised) {
+/**
+ * A hand is in the white or the raised row. What it left ringing in the other row fades: the rows clash. A hand that has
+ * just appeared may be one that went away, so it also ends what `hands` no longer seen left there.
+ */
+function turn({ place, raised }, hands) {
   if (rows.get(place) === raised) return;
+  const appeared = !rows.has(place);
   rows.set(place, raised);
   for (const [note, struck] of ringing) {
-    if (struck.place !== place || struck.raised === raised) continue;
+    const own = struck.place === place || (appeared && !hands.some((hand) => hand.place === struck.place));
+    if (!own || struck.raised === raised) continue;
     synth.release(note, 0, 0.12);
     ringing.delete(note);
   }
 }
 
 /** A finger tapped on `key`, or swiped on to it. */
-function strike({ finger, place, key, speed, delay }) {
-  const before = held.get(finger);
+function strike({ finger, place, key, speed, delay = 0 }) {
+  const before = held.get(finger), clock = audio.currentTime * 1000;
+  // The tracker answers now early, now late, so the keys of a swipe are kept apart by the clock of the sound.
+  if (before) delay = Math.max(delay, before.at + KEY_GAP_MS - clock);
   synth.play(key.midi, speed, delay);
-  held.set(finger, { note: key.midi, place, raised: key.raised });
+  held.set(finger, { note: key.midi, place, raised: key.raised, at: clock + delay });
   ringing.delete(key.midi);
-  if (before) letGo(before, delay);
+  if (before) letGo(before, delay, true);
 }
 
 function lift(finger) {
@@ -266,19 +308,22 @@ function lift(finger) {
   if (before) letGo(before);
 }
 
-/** No finger plays this note any more, unless another holds the same one. */
-function letGo(struck, delay) {
+/** No finger plays this note any more, unless another holds the same one. `swept` says that a swipe went on from it. */
+function letGo(struck, delay = 0, swept = false) {
   const { note, place, raised } = struck;
   if ([...held.values()].some((other) => other.note === note)) return;
-  if (free.checked && rows.get(place) === raised) ringing.set(note, struck);
-  else synth.release(note, delay);
+  if (free.checked && rows.get(place) === raised) {
+    ringing.set(note, struck);
+    if (swept) synth.release(note, delay, SWEPT_S);
+  } else synth.release(note, delay);
 }
 
-function show({ type, finger, key, speed }, hands, now) {
+/** Shows an event, the first of those that are `left` in this frame. */
+function show({ type, finger, key, speed, unseen }, left, hands, now) {
   if (type === 'up') return light.lift(finger, now);
-  const hand = hands.find(({ tips }) => tips.some((tip) => tip.finger === finger));
-  const tip = hand.tips.find((tip) => tip.finger === finger);
-  if (type === 'slide') light.slide({ finger, key, tip, now });
+  const hand = hands.find(({ tips }) => tips.some((tip) => tip.finger === finger)); // or undefined: a sweep goes on unseen
+  const tip = hand?.tips.find((tip) => tip.finger === finger);
+  if (type === 'slide') light.slide({ finger, key, tip, unseen, left: left.filter((event) => event.finger === finger).length, now });
   else light.press({ finger, key, tip, size: hand.size, strength: strengthOf(speed), now });
 }
 
@@ -303,7 +348,10 @@ for (const choice of [free, $('full')]) choice.addEventListener('change', setPia
 addEventListener('resize', resize);
 addEventListener('pointermove', wakeControls);
 // No frames arrive while the page is hidden; that is not slow tracking.
-document.addEventListener('visibilitychange', () => watch.restart(performance.now()));
+document.addEventListener('visibilitychange', () => {
+  watch.restart(performance.now());
+  setDeadline();
+});
 setSensitivity();
 setPiano();
 resize();

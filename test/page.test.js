@@ -4,7 +4,7 @@ import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { frequencyOf, NOTES } from '../keyboard.js';
 import { renderNote } from '../synth.js';
-import { FINGERS, FIVE, INDEX, LITTLE, MIDDLE, RING, STAGE, THUMB, freeName, keyName, middleOf, smooth, wristFor } from './simulation.js';
+import { FINGERS, FIVE, INDEX, LITTLE, MIDDLE, RING, STAGE, STEP, THUMB, freeName, keyName, middleOf, smooth, wristFor } from './simulation.js';
 
 const { width: WIDTH, height: HEIGHT } = STAGE;
 const SIZE = 150, RATE = 8000;
@@ -14,13 +14,23 @@ const SIZE = 150, RATE = 8000;
 let landmarks = []; // what the tracker sees
 let closed = 0; // camera pictures given back
 let answer; // how the page takes the tracker's answers
+let worker; // the tracker now running, {takes: ms for a picture, or undefined if it hangs, ended}
 let toPage; // hands the page the next camera picture
 let recordings = 'missing'; // or 'slow', 'broken'
 let boxes = [], names = []; // on screen now: {x, y, w, h} and {name, x, y}
 let order = []; // 'sound' and 'drawing', as they happen
-const voices = []; // every sound started: {samples, level, delay, released, damping}
+const voices = []; // every sound started: {samples, level, startsAt, delay, released, dampedAt, damping, endsAt}, in s but for the delay
 const elements = {};
 const motion = { matches: false };
+const documentHandlers = {};
+let now = 0; // the time of the video, in ms, by which the sound goes too,
+let behind = 0; // so many ms behind it
+
+// The page's own clock, which can be moved on.
+const clock = performance.now.bind(performance);
+let skipped = 0;
+performance.now = () => clock() + skipped;
+const pageChecks = () => new Promise((resolve) => setTimeout(resolve, 300)); // it looks for trouble every 250 ms
 
 /** A canvas that remembers its rounded boxes and names, as long as they can be seen. */
 const newPen = (canvas) => new Proxy({
@@ -48,7 +58,7 @@ class Node {
 const cameraTrack = { addEventListener(_, handler) { this.unplug = handler; }, stop() {} };
 
 Object.assign(globalThis, {
-  document: { getElementById: element, createElement: element, addEventListener() {} },
+  document: { getElementById: element, createElement: element, hidden: false, addEventListener(type, handler) { documentHandlers[type] = handler; } },
   addEventListener() {},
   matchMedia: () => motion,
   requestAnimationFrame() {},
@@ -57,7 +67,7 @@ Object.assign(globalThis, {
   devicePixelRatio: 1,
   AudioContext: class {
     sampleRate = RATE;
-    currentTime = 0;
+    get currentTime() { return (now - behind) / 1000; }
     resume() {}
     createBuffer(_, length) { return { length, copyToChannel(samples) { this.samples = samples; } }; }
     async decodeAudioData() { throw new Error('broken'); }
@@ -66,23 +76,31 @@ Object.assign(globalThis, {
   ConvolverNode: Node,
   BiquadFilterNode: Node,
   GainNode: class extends Node {
-    gain = { setTargetAtTime: (_, at, seconds) => { this.damping = seconds; } };
+    gain = { cancelScheduledValues() {}, setTargetAtTime: (_, at, seconds) => { Object.assign(this, { dampedAt: at, damping: seconds }); } };
     constructor(_, { gain } = {}) { super(); this.level = gain; }
   },
   AudioBufferSourceNode: class extends Node {
     constructor(_, { buffer }) { super(); this.samples = buffer.samples; }
     get level() { return this.next.next.level; }
     get damping() { return this.next.next.damping; }
-    start(at) { this.released = false; this.delay = at * 1000; voices.push(this); order.push('sound'); }
-    stop() { this.released = true; this.onended(); }
+    get dampedAt() { return this.next.next.dampedAt; }
+    start(at) { Object.assign(this, { released: false, startsAt: at, delay: at * 1000 - now + behind }); voices.push(this); order.push('sound'); }
+    stop(at) { this.released = true; this.endsAt = at; }
   },
   MediaStreamTrackProcessor: class {
     readable = { getReader: () => ({ read: () => new Promise((resolve) => { toPage = (value) => resolve({ value }); }) }) };
   },
-  Worker: class { // the tracker, which answers at once
+  Worker: class { // the tracker
+    takes = 0;
+    constructor() { worker = this; }
+    terminate() { this.ended = true; }
     set onmessage(handler) { answer = handler; }
     get onmessage() { return answer; }
-    postMessage({ folder, now, picture }) { this.onmessage({ data: folder ? { ready: true } : { now, landmarks, picture } }); }
+    postMessage({ folder, now, picture }) {
+      if (this.takes === undefined) return;
+      skipped += this.takes;
+      this.onmessage({ data: folder ? { ready: true } : { now, landmarks, picture } });
+    }
   },
   fetch: () => ({
     missing: Promise.resolve({ ok: false }), slow: new Promise(() => {}), broken: Promise.resolve({ ok: true, arrayBuffer: async () => new ArrayBuffer(8) }),
@@ -109,11 +127,11 @@ function hand({ x, y = 460, drops = {}, mirror = false }) {
     .map(([px, py]) => ({ x: 1 - (wrist.x + (mirror ? -SIZE : SIZE) * px) / WIDTH, y: (wrist.y + SIZE * py) / HEIGHT }));
 }
 
-let now = 0;
 /** Shows the page `ms` of video at 30 fps, where `handsAt(u)` gives the hands for u from 0 to 1. */
 async function show(ms, handsAt, each = () => {}) {
   for (let t = 0; t < ms; t += 1000 / 30) {
     now += 1000 / 30;
+    for (const voice of voices.filter(({ endsAt }) => endsAt <= now / 1000)) voice.onended();
     landmarks = handsAt(Math.min(1, (t + 1000 / 30) / ms)).map(hand);
     order = [];
     toPage({ timestamp: now * 1000, displayWidth: WIDTH, displayHeight: HEIGHT, close() { closed++; } });
@@ -254,7 +272,8 @@ test('R30 a swipe sounds each key it crosses, one after another, and shows and h
     await move(held, there, 400);
     await move(there, there, 400);
     assert.deepEqual([voices.map(nameOf), sounding(), keysShown()], [keys, [keys.at(-1)], [keys.at(-1)]]);
-    assert.ok(voices.every(({ level }) => level === voices[0].level), 'the touch of the tap');
+    const loudness = voices.map(({ level }) => 20 * Math.log10(level));
+    assert.ok(loudness.every((db, i) => i === 0 || Math.abs(db - loudness[i - 1]) <= 1), `${loudness}`);
     await move(there, { x: there.x });
     await move({ x: there.x }, { x: there.x }, 400);
     assert.deepEqual([sounding(), keysShown()], [[], []]);
@@ -285,10 +304,135 @@ test('R29 free play: a note rings on after the lift, and fades when its own hand
   await show(300, both(still, (u) => ({ y: 460 + (RAISED - 460) * smooth(u) })));
   await show(400, both(still, () => ({ y: RAISED })));
   assert.deepEqual(sounding(), [left], 'only the raised hand lets its notes go');
-  assert.ok(voices.find((v) => v.released).damping * Math.log(10 ** 1.5) <= 0.5, '30 dB within 500 ms');
+  assert.ok(voices.find((v) => v.released).damping <= FADED);
   await show(400, both(still, (u) => ({ y: RAISED, ...tapped(u) })));
   await show(400, both(tapped, () => ({ y: RAISED })));
   assert.deepEqual([sounding().sort(), voices.length], [[left, freeName(12, true, INDEX)].sort(), 4]);
+});
+
+const FADED = 0.5 / Math.log(10 ** 1.5); // the slowest damping, as a time constant in s, that takes off 30 dB within 500 ms
+
+test('R31 free play: the keys that a sweep has left fade gently, and at once when the hand is raised', async () => {
+  await begin('free');
+  const from = { x: middleOf(5) }, held = { ...from, drops: down(INDEX) }, there = { x: middleOf(11), drops: down(INDEX) }, last = freeName(11, false, INDEX);
+  await move(from, from, 1200);
+  await move(from, held);
+  await move(held, there, 250);
+  await move(there, there, 200);
+  await move(there, { x: there.x });
+  await move({ x: there.x }, { x: there.x }, 100);
+  assert.deepEqual([voices.length, sounding()], [7, [last]], 'only the last key rings on');
+  assert.ok(voices.slice(0, -1).every(({ damping }) => damping > 0.3 && damping < 0.4), `${voices.map(({ damping }) => damping)}`);
+  assert.ok(voices.slice(0, -1).every(({ dampedAt }, i) => Math.abs(dampedAt - voices[i + 1].startsAt) < 1e-6), 'each until the next one sounds');
+  await move({ x: there.x }, { x: there.x, y: RAISED }, 300);
+  assert.ok(voices.every(({ damping }) => damping <= FADED), `${voices.map(({ damping }) => damping)}`);
+});
+
+test('R31 the keys of a glissando sound apart when the tracker answers now early, now late', async () => {
+  await begin();
+  const from = { x: middleOf(1) }, held = { ...from, drops: down(INDEX) }, there = { x: middleOf(17), drops: down(INDEX) };
+  const jitter = () => { behind = behind ? 0 : 25; };
+  await move(from, from, 1200);
+  await move(from, held);
+  await move(held, there, 300, jitter);
+  await move(there, there, 200, jitter);
+  behind = 0;
+  assert.equal(voices.length, 17);
+  const gaps = voices.slice(1).map(({ startsAt }, i) => 1000 * (startsAt - voices[i].startsAt));
+  assert.ok(Math.min(...gaps) >= 9.99, `${gaps.map(Math.round)}`);
+});
+
+/** A finger sweeps to the right at 20 keys a second, and after 6 keys its hand is no longer seen. */
+async function loseHand(piano) {
+  await begin(piano);
+  const from = { x: middleOf(1) }, held = { ...from, drops: down(INDEX) }, there = { x: middleOf(7), drops: down(INDEX) };
+  await move(from, from, 1200);
+  await move(from, held);
+  await move(held, there, 300);
+  return { seen: voices.length, there };
+}
+
+test('R31 a sweep goes on with sound and light while its hand is unseen, and then lets its last key go', async () => {
+  const { seen } = await loseHand('full');
+  assert.ok(seen >= 6);
+  const places = new Map(); // of each lit key
+  await show(330, () => [], () => { for (const [i, name] of keysShown().entries()) places.set(name, boxes.filter((b) => b.h > 2 * b.w)[i].x); });
+  const heard = voices.map(nameOf);
+  assert.ok(heard.length >= seen + 2 && heard.length <= seen + 4, `${seen} keys seen, ${heard.length - seen} unseen`);
+  assert.deepEqual(heard, heard.map((_, i) => keyName(1 + i, false, INDEX)), 'no key is left out');
+  assert.deepEqual(sounding(), [heard.at(-1)]);
+  // Of two keys in one picture only the second is drawn. Each lies one step to the right of the one before.
+  const starts = heard.slice(seen).flatMap((name, i) => (places.has(name) ? [places.get(name) - i * STEP * WIDTH] : []));
+  assert.ok(starts.length >= 2 && Math.max(...starts) - Math.min(...starts) < 1, `${starts}`);
+  await show(500, () => []);
+  assert.deepEqual([sounding(), keysShown(), voices.length], [[], [], heard.length], 'the hand never came back');
+  assert.equal(elements.panel.hidden, true, 'the page goes on');
+});
+
+test('R31 a hand that is seen again behind the keys that ran on plays none of them twice', async () => {
+  const { seen, there } = await loseHand('free');
+  await show(250, () => []);
+  const ahead = voices.length;
+  assert.ok(ahead > seen);
+  await move(there, there, 300);
+  assert.equal(voices.length, ahead, 'it waits on the last key');
+  await move(there, { ...there, x: middleOf(10) }, 200);
+  const heard = voices.map(nameOf);
+  assert.deepEqual(heard, heard.map((_, i) => freeName(1 + i, false, INDEX)));
+  assert.ok(heard.length >= ahead + 2);
+  await move({ ...there, x: middleOf(10) }, { x: middleOf(10) });
+  await show(600, () => [{ x: middleOf(10) }]);
+  assert.deepEqual(sounding(), [heard.at(-1)], 'the last key rings');
+});
+
+test('R31 no note is stuck or runs on when the page is hidden or the camera stops while the hand is unseen', async () => {
+  for (const back of [true, false]) {
+    await loseHand('full');
+    await show(200, () => []);
+    const before = voices.length;
+    document.hidden = true;
+    documentHandlers.visibilitychange();
+    now += 5000; // no pictures
+    document.hidden = false;
+    documentHandlers.visibilitychange();
+    await show(100, () => (back ? [{ x: middleOf(9), drops: down(INDEX) }] : []));
+    assert.deepEqual([sounding(), voices.length], [[], before]);
+  }
+  await loseHand('free');
+  await show(200, () => []);
+  const before = voices.length;
+  cameraTrack.unplug();
+  assert.deepEqual([sounding(), voices.length], [[], before]);
+  await elements.start.handlers.click();
+  await show(400, () => []);
+  assert.deepEqual([sounding(), voices.length], [[], before]);
+});
+
+test('R31 a lift or a release does not silence a key that is still to sound', async () => {
+  const { Synth } = await import('../synth.js');
+  const synth = await Synth.prepare(new AudioContext(), [60], frequencyOf);
+  voices.length = 0;
+  synth.play(60, 6, 50);
+  synth.release(60);
+  assert.ok(voices[0].dampedAt >= voices[0].startsAt && voices[0].endsAt > voices[0].startsAt + 0.5);
+  synth.release(60, 0, 0.1);
+  assert.equal(voices[0].damping, 0.1, 'a note that fades can still be told to fade faster');
+});
+
+test('R29 black keys that a hand left ringing fade when it comes back on the white ones', async () => {
+  await begin('free');
+  const left = { x: middleOf(3), mirror: true }, right = { x: middleOf(12) }, tapped = (u) => ({ drops: { [INDEX]: 0.45 * (smooth(3 * u) - smooth(3 * u - 2)) } });
+  await show(1200, () => [left, right]);
+  await show(300, (u) => [{ ...left, y: 460 + (RAISED - 460) * smooth(u) }, right]);
+  await show(300, () => [{ ...left, y: RAISED }, right]);
+  await show(400, (u) => [{ ...left, y: RAISED, ...tapped(u) }, { ...right, ...tapped(u) }]);
+  await show(300, () => [{ ...left, y: RAISED }, right]);
+  await show(1500, () => [right]);
+  const [black, white] = [freeName(3, true, INDEX, true), freeName(12, false, INDEX)];
+  assert.deepEqual(sounding().sort(), [black, white].sort());
+  await show(100, () => [left, right]);
+  assert.deepEqual(sounding(), [white], 'the other hand keeps its note');
+  assert.ok(voices.find((v) => v.released).damping <= FADED);
 });
 
 test('R29 a held note stays when its hand is raised, and is not left ringing in the wrong row', async () => {
@@ -429,6 +573,89 @@ test('an error in one picture still gives the picture back to the camera, and pl
   assert.equal(closed, before + 1);
   await move(rest, { ...rest, drops: down(INDEX) });
   assert.deepEqual(sounding(), [keyName(5, false, INDEX)]);
+});
+
+test('R16 the page says to plug the laptop in when the tracker answers late', async () => {
+  await begin();
+  const rest = { x: middleOf(5) }, slower = { takes: 60 };
+  await move(rest, rest, 400);
+  await pageChecks();
+  assert.equal(elements.trouble.textContent, '');
+  Object.assign(worker, slower);
+  await move(rest, rest, 2200);
+  await pageChecks();
+  worker.takes = 0;
+  assert.equal(elements.trouble.textContent, 'The sound comes a little late. Close other programs, and plug the laptop in if it runs on battery.');
+});
+
+test('R9 a tracker that hangs or dies is ended, and a retry plays again with a new one', async () => {
+  const rest = { x: middleOf(5) }, pressed = { ...rest, drops: down(INDEX) };
+  const play = async () => {
+    await begin();
+    await move(rest, rest, 400);
+    await move(rest, pressed);
+    assert.deepEqual(sounding(), [keyName(5, false, INDEX)]);
+  };
+  const stopped = () => assert.deepEqual([sounding(), elements.message.textContent, elements.panel.hidden, worker.ended], [[], 'Hand tracking stopped working. Try again.', false, true]);
+  await play();
+  worker.takes = undefined;
+  await move(pressed, pressed, 60);
+  skipped += 2500;
+  await pageChecks();
+  assert.equal(worker.ended, undefined, 'it still has time');
+  Object.assign(document, { hidden: true });
+  skipped += 60_000;
+  await pageChecks();
+  Object.assign(document, { hidden: false });
+  documentHandlers.visibilitychange();
+  await pageChecks();
+  assert.equal(worker.ended, undefined, 'a hidden page does not count');
+  skipped += 3000;
+  await pageChecks();
+  stopped();
+  // Dying is noticed at once.
+  await elements.start.handlers.click();
+  await play();
+  worker.onerror({});
+  stopped();
+  // The first picture may take longer.
+  await elements.start.handlers.click();
+  worker.takes = undefined;
+  await move(rest, rest, 60);
+  skipped += 9000;
+  await pageChecks();
+  assert.equal(worker.ended, undefined);
+  // Unplugging the camera meanwhile leaves no busy tracker behind.
+  cameraTrack.unplug();
+  await elements.start.handlers.click();
+  await play();
+});
+
+test('R9 a browser that gives a page no camera pictures of its own, such as Firefox, plays from the video', async () => {
+  const { MediaStreamTrackProcessor } = globalThis, rest = { x: middleOf(5) };
+  cameraTrack.unplug();
+  delete globalThis.MediaStreamTrackProcessor;
+  globalThis.VideoFrame = class { displayWidth = WIDTH; displayHeight = HEIGHT; close() { closed++; } };
+  elements.video.requestVideoFrameCallback = (callback) => { toPage = () => callback(now); };
+  await elements.start.handlers.click();
+  await begin();
+  await move(rest, rest, 400);
+  await move(rest, { ...rest, drops: down(INDEX) });
+  assert.deepEqual(sounding(), [keyName(5, false, INDEX)]);
+
+  // Pictures that cannot be read at all stop the page with a message.
+  cameraTrack.unplug();
+  const { error } = console;
+  console.error = () => {};
+  elements.video.requestVideoFrameCallback = () => { throw new TypeError('no pictures'); };
+  await elements.start.handlers.click();
+  await new Promise(setImmediate);
+  console.error = error;
+  assert.match(elements.message.textContent, /pictures could not be read/);
+  assert.equal(elements.panel.hidden, false);
+
+  Object.assign(globalThis, { MediaStreamTrackProcessor });
+  await elements.start.handlers.click();
 });
 
 test('a held note is released when the hand is lost, and when the camera is unplugged', async () => {

@@ -66,6 +66,9 @@ export const strengthOf = (speed) => Math.min(1, Math.max(0, (speed - SOFT) / (H
 /** Loudness of a tap in dB below the hardest one. */
 export const loudnessOf = (speed) => RANGE_DB * (strengthOf(speed) - 1);
 
+/** The speed of a tap that is `db` louder than one at `speed`, but no softer or louder than a tap can be. */
+export const louderBy = (speed, db) => SOFT + (HARD - SOFT) * Math.min(1, Math.max(0, strengthOf(speed) + db / RANGE_DB));
+
 /** Average level of the beginning of a sound, given its channels. */
 function levelOf(channels, sampleRate) {
   const length = Math.min(channels[0].length, Math.round(LEVEL_SECONDS * sampleRate));
@@ -85,7 +88,7 @@ export class Synth {
   #output;
   #strings = new Map(); // note -> {buffer, frequency, level}
   #recordings = new Map(); // recorded note -> {soft, hard}, each {buffer, gain}
-  #voices = new Map(); // note -> voice, those that can still be damped
+  #voices = new Map(); // note -> its latest voice, also while that is fading
   #sounding = new Set(); // all voices but those cut short, also those that are fading; oldest first
 
   constructor(context) {
@@ -158,8 +161,9 @@ export class Synth {
     });
     const gain = new GainNode(context, { gain: HARDEST * 10 ** (loudnessOf(speed) / 20) * (recording?.gain ?? 1) });
     source.connect(tone).connect(gain).connect(this.#output);
-    source.start(context.currentTime + delay / 1000);
-    const voice = { note, source, gain };
+    const at = context.currentTime + delay / 1000;
+    source.start(at);
+    const voice = { note, source, gain, at };
     source.onended = () => {
       this.#sounding.delete(voice);
       if (this.#voices.get(note) === voice) this.#voices.delete(note);
@@ -169,20 +173,24 @@ export class Synth {
     if (this.#sounding.size > VOICES) {
       const oldest = this.#sounding.values().next().value;
       this.#sounding.delete(oldest);
+      if (this.#voices.get(oldest.note) === oldest) this.#voices.delete(oldest.note);
       this.#damp(oldest, 0, 0.02);
     }
   }
 
-  /** Damps the note, `delay` ms from now, over a few multiples of `seconds`, so it never cuts off with a click. */
+  /**
+   * Damps the note, `delay` ms from now, over a few multiples of `seconds`, so it never cuts off with a click. A note
+   * that is still to sound is not silenced, and one that is fading takes on the new pace.
+   */
   release(note, delay = 0, seconds = 0.18) {
     const voice = this.#voices.get(note);
     if (voice) this.#damp(voice, delay, seconds);
   }
 
   #damp(voice, delay, seconds) {
-    const at = this.#context.currentTime + delay / 1000;
+    const at = Math.max(voice.at, this.#context.currentTime + delay / 1000);
+    voice.gain.gain.cancelScheduledValues(at);
     voice.gain.gain.setTargetAtTime(0, at, seconds);
     voice.source.stop(at + 8 * seconds);
-    if (this.#voices.get(voice.note) === voice) this.#voices.delete(voice.note);
   }
 }

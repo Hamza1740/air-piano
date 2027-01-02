@@ -9,7 +9,7 @@ Play an invisible piano in front of your webcam. Tap your fingers in the air and
 
 ## Run it
 
-You need Python 3, a webcam and Chrome.
+You need Python 3, a webcam and Chrome. Browsers based on Firefox work too, a little slower.
 
 ```bash
 git clone https://github.com/Hamza1740/air-piano.git
@@ -25,7 +25,7 @@ The video stays on your device.
 
 ## Tests
 
-`npm test` needs Node.js and takes a few minutes. The tests use simulated hands.
+`npm test` needs Node.js and takes a few minutes. The tests use simulated hands, and recordings of one player's hands in `test/real-hands`: only the positions of hand points, no pictures, shared with the player's consent.
 
 ## Credits
 

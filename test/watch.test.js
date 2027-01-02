@@ -77,10 +77,10 @@ test('the slow message stays below 18 fps, and goes within 4 s of a rise from 12
 test('a slow first frame is not counted, but no frames at all are', () => {
   const watch = new TrackingWatch();
   watch.restart(0);
-  assert.deepEqual(watch.problems(3000), { low: false, noHand: true, slow: true });
+  assert.deepEqual(watch.problems(3000), { low: false, late: false, noHand: true, slow: true });
   watch.frame(5000, true);
-  assert.deepEqual(watch.problems(5000), { low: false, noHand: false, slow: false });
-  assert.deepEqual(watch.problems(8000), { low: false, noHand: true, slow: true }); // the camera froze
+  assert.deepEqual(watch.problems(5000), { low: false, late: false, noHand: false, slow: false });
+  assert.deepEqual(watch.problems(8000), { low: false, late: false, noHand: true, slow: true }); // the camera froze
 });
 
 test('R16 a wrist below the picture for 3 s is reported once, for 6 s or until it is seen', () => {
@@ -100,4 +100,27 @@ test('R16 a wrist below the picture for 3 s is reported once, for 6 s or until i
   assert.deepEqual(said(20_000, 40_000, (t) => t > 22_000), [], 'only once');
   watch.start(40_000);
   assert.equal(said(40_000, 50_000, (t) => t < 45_000).at(-1) < 45_000, true, 'goes when the wrist is seen');
+});
+
+test('R16 slow answers of the tracker are reported once, for 6 s, and never while tracking is too slow', () => {
+  const said = (from, to, took, every = 40) => {
+    const times = [];
+    for (let t = from; t < to; t += every) {
+      watch.frame(t, true, false, took(t));
+      const { late, slow } = watch.problems(t);
+      assert.ok(!(late && slow));
+      if (late) times.push(t);
+    }
+    return times;
+  };
+  const watch = new TrackingWatch();
+  watch.start(0);
+  assert.deepEqual(said(0, 20_000, (t) => (t % 3 === 0 ? 100 : 18)), [], 'a few late ones do not matter');
+  watch.start(20_000);
+  assert.deepEqual(said(20_000, 22_900, () => 58), []);
+  const shown = said(22_920, 60_000, () => 58);
+  assert.ok(shown[0] < 23_100 && shown.at(-1) > 28_900 && shown.at(-1) < 29_100, `${shown[0]} to ${shown.at(-1)}`);
+  watch.start(60_000);
+  assert.deepEqual(said(60_000, 70_000, () => 80, 90), [], 'too slow');
+  assert.ok(said(70_000, 80_000, () => 58).length > 100, 'and afterwards');
 });

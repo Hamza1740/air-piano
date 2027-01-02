@@ -43,7 +43,7 @@ const between = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
 const ease = (u) => (u <= 0 ? 0 : u >= 1 ? 1 : u * u * (3 - 2 * u));
 
 const CALM_HZ = 1; // how strongly a still point of a hand is held: a cutoff frequency,
-const RELEASE = 0.3; // which rises by this for every pixel per second
+const RELEASE = 0.5; // which rises by this for every pixel per second
 
 /**
  * Takes the shake out of hands that are drawn: a filter that holds a still point and lets go as it speeds up (the
@@ -106,12 +106,19 @@ export class Light {
     this.#notes.push({ finger, key, colour, x: tip.x, y: tip.y, size, strength, at: now, trail: [place], struck: [place] });
   }
 
-  /** The finger, now at `tip`, swiped on to `key`. */
-  slide({ finger, key, tip, now }) {
+  /**
+   * The finger, now at `tip`, swiped on to `key`, the first of the `left` keys that it still has to cross in this frame.
+   * A finger that is not seen has no `tip`, and is taken to be `unseen` pixels further to the side for each key.
+   */
+  slide({ finger, key, tip, unseen, left, now }) {
     const note = this.#held(finger), colour = colourOf(key.pitch);
     if (!note) return;
-    Object.assign(note, { key, colour, x: tip.x, y: tip.y, at: now });
-    note.struck.push({ x: tip.x, y: tip.y, at: now, colour });
+    const last = note.trail.at(-1), { x, y } = tip ?? { x: last.x + left * unseen, y: last.y };
+    Object.assign(note, { key, colour, x, y, at: now });
+    const place = { x: last.x + (x - last.x) / left, y: last.y + (y - last.y) / left, at: now, colour };
+    note.trail.push(place);
+    note.struck.push(place);
+    while (note.struck.length > 2 && now - note.struck[1].at > RIBBON_FADE_MS) note.struck.splice(1, 1);
   }
 
   #held = (finger) => this.#notes.find((note) => note.finger === finger && note.liftedAt === undefined);
@@ -438,14 +445,23 @@ function curve(path, points) {
   path.lineTo(points.at(-1).x, points.at(-1).y);
 }
 
+const HALO = 64; // pixels across: on `glow` hardly any is larger
+const halos = new Map(); // colour -> its halo as an image. Every key has a few colours, so there are at most some hundred
+
+/** A soft round light. It is drawn once for each colour, because a new gradient for each one keeps the graphics card busy. */
 function halo(pen, x, y, radius, colour, alpha) {
-  const light = pen.createRadialGradient(x, y, 0, x, y, radius);
-  light.addColorStop(0, css(colour, alpha));
-  light.addColorStop(0.25, css(colour, 0.38 * alpha));
-  light.addColorStop(0.6, css(colour, 0.08 * alpha));
-  light.addColorStop(1, css(colour, 0));
-  pen.fillStyle = light;
-  pen.fillRect(x - radius, y - radius, 2 * radius, 2 * radius);
+  const name = css(colour);
+  if (!halos.has(name)) {
+    const canvas = Object.assign(document.createElement('canvas'), { width: HALO, height: HALO }), middle = HALO / 2;
+    const image = canvas.getContext('2d'), light = image.createRadialGradient(middle, middle, 0, middle, middle, middle);
+    for (const [place, share] of [[0, 1], [0.25, 0.38], [0.6, 0.08], [1, 0]]) light.addColorStop(place, css(colour, share));
+    image.fillStyle = light;
+    image.fillRect(0, 0, HALO, HALO);
+    halos.set(name, canvas);
+  }
+  pen.globalAlpha = alpha;
+  pen.drawImage(halos.get(name), x - radius, y - radius, 2 * radius, 2 * radius);
+  pen.globalAlpha = 1;
 }
 
 // A relaxed right hand, thumb on the left: wrist at the origin, wrist to middle knuckle 1, y down.

@@ -22,6 +22,8 @@ export const FINGERS = [
 export const CENTRE = { x: 0.062, y: -0.736 };
 
 export const smooth = (u) => (u <= 0 ? 0 : u >= 1 ? 1 : u * u * (3 - 2 * u));
+/** A finger that goes down at `from` and starts to lift at `to`, with depth 1. */
+export const press = (t, from, to) => smooth((t - from) / 100) - smooth((t - to) / 120);
 /** The standard tap, starting at 0, with depth 1. */
 export const tapShape = (t, down = 100) => smooth(t / down) - smooth((t - down - 80) / 120);
 
@@ -39,10 +41,12 @@ export function randomSource(seed) {
 /**
  * Shows hands to the page's finger keys under the standard conditions and returns every event.
  * A hand is {size, mirror, wrist(t), drops(t)}: where its wrist is, in stage pixels, and how far each finger
- * is lowered, in hand sizes. `shape(i, [x, y], t)` can bend it, and it is not tracked while `unseen(t)`. No pictures come at all while `paused(t)`. `clock` is how wrong frame times are, in ms. `onFrame` gets the true time and
- * the hands as the page would draw them. `piano` is 'free' or 'full'. An event's `sounds` is when its note is heard.
+ * is lowered, in hand sizes. `shape(i, [x, y], t)` can bend it, and it is tracked only while its `seen(t)`, if it has
+ * one. No hand is tracked while `unseen(t)`, and no pictures come at all while `paused(t)`. `clock` is how wrong frame
+ * times are, in ms. With `mixed` the hands come in random order. `onFrame` gets the true time and the hands as the page
+ * would draw them. `piano` is 'free' or 'full'. An event's `sounds` is when its note is heard.
  */
-export function run({ random, hands, ms, noise = 2, fps = 28, loss = 0, sensitivity = 5, clock = 0, piano = 'full', unseen, paused, onFrame }) {
+export function run({ random, hands, ms, noise = 2, fps = 28, loss = 0, sensitivity = 5, clock = 0, piano = 'full', mixed, unseen, paused, onFrame }) {
   const { uniform, gauss } = random;
   const fingerKeys = new FingerKeys();
   fingerKeys.threshold = thresholdFor(sensitivity);
@@ -53,7 +57,7 @@ export function run({ random, hands, ms, noise = 2, fps = 28, loss = 0, sensitiv
     t += (1000 / fps) * (1 + (uniform() - 0.5) * 0.7);
     if (uniform() < 0.03) continue; // a skipped frame
     if (paused?.(t)) continue;
-    const landmarks = hands.map(({ size = 150, mirror, wrist, drops, shape = (i, point) => point }) => {
+    const landmarks = hands.filter(({ seen }) => !seen || seen(t)).map(({ size = 150, mirror, wrist, drops, shape = (i, point) => point }) => {
       const { x, y } = wrist(t), lowered = drops(t), side = mirror ? -size : size;
       return [[0, 0], ...FINGERS.flatMap((joints, f) => joints.map(([px, py], j) => [px, py + (j / 3) * lowered[f]]))]
         .map((point, i) => shape(i, point, t))
@@ -63,6 +67,7 @@ export function run({ random, hands, ms, noise = 2, fps = 28, loss = 0, sensitiv
           y: (y + size * py + noise * gauss()) / STAGE.height,
         }));
     });
+    if (mixed && uniform() < 0.5) landmarks.reverse();
     const read = fingerKeys.read({
       landmarks: uniform() < loss || unseen?.(t) ? [] : landmarks, video: STAGE, stage: STAGE,
       t: clock ? t + (2 * uniform() - 1) * clock : t,
@@ -102,6 +107,7 @@ export function freeName(position, raised, f, mirror = false) {
   return (raised ? BLACK_BESIDE[letter] : letter) + (2 + Math.floor(index / 5));
 }
 
+export const notesOf = (events) => events.filter((e) => e.type === 'down' || e.type === 'slide');
 export const between = (random, low, high) => low + (high - low) * random.uniform();
 export const pick = (random, list) => list[Math.floor(random.uniform() * list.length)];
 
