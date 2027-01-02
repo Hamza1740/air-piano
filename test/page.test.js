@@ -21,7 +21,8 @@ let boxes = [], names = []; // on screen now: {x, y, w, h} and {name, x, y}
 let order = []; // 'sound' and 'drawing', as they happen
 const voices = []; // every sound started: {samples, level, startsAt, delay, released, dampedAt, damping, endsAt}, in s but for the delay
 const elements = {};
-const motion = { matches: false };
+const motion = { matches: false }, touch = { matches: false };
+const locks = []; // every time the page asked for the screen to stay on
 const documentHandlers = {};
 let now = 0; // the time of the video, in ms, by which the sound goes too,
 let behind = 0; // so many ms behind it
@@ -60,7 +61,7 @@ const cameraTrack = { addEventListener(_, handler) { this.unplug = handler; }, s
 Object.assign(globalThis, {
   document: { getElementById: element, createElement: element, hidden: false, addEventListener(type, handler) { documentHandlers[type] = handler; } },
   addEventListener() {},
-  matchMedia: () => motion,
+  matchMedia: (query) => (query.includes('pointer') ? touch : motion),
   requestAnimationFrame() {},
   cancelAnimationFrame() {},
   Path2D: class { moveTo() {} lineTo() {} quadraticCurveTo() {} closePath() {} },
@@ -109,7 +110,7 @@ Object.assign(globalThis, {
 console.warn = () => {}; // the page says there which recordings are missing
 Object.defineProperty(globalThis, 'navigator', { value: { mediaDevices: {
   getUserMedia: async () => ({ getVideoTracks: () => [cameraTrack], getTracks: () => [cameraTrack] }),
-} } });
+}, audioSession: {}, wakeLock: { request: async () => { const lock = { release() { this.released = true; } }; locks.push(lock); return lock; } } } });
 await import('../main.js');
 await elements.start.handlers.click();
 assert.ok(toPage, elements.message.textContent);
@@ -575,7 +576,7 @@ test('an error in one picture still gives the picture back to the camera, and pl
   assert.deepEqual(sounding(), [keyName(5, false, INDEX)]);
 });
 
-test('R16 the page says to plug the laptop in when the tracker answers late', async () => {
+test('R16 the page says to plug the device in when the tracker answers late', async () => {
   await begin();
   const rest = { x: middleOf(5) }, slower = { takes: 60 };
   await move(rest, rest, 400);
@@ -585,7 +586,7 @@ test('R16 the page says to plug the laptop in when the tracker answers late', as
   await move(rest, rest, 2200);
   await pageChecks();
   worker.takes = 0;
-  assert.equal(elements.trouble.textContent, 'The sound comes a little late. Close other programs, and plug the laptop in if it runs on battery.');
+  assert.equal(elements.trouble.textContent, 'The sound comes a little late. Close other programs, and plug the device in if it runs on battery.');
 });
 
 test('R9 a tracker that hangs or dies is ended, and a retry plays again with a new one', async () => {
@@ -668,4 +669,30 @@ test('a held note is released when the hand is lost, and when the camera is unpl
     await end();
     assert.deepEqual([sounding(), keysShown()], [[], []]);
   }
+});
+
+test('a phone is asked to lie on its side, its screen stays on, and its silent switch does not mute the piano', async () => {
+  const stage = elements.stage, { clientWidth, clientHeight } = stage;
+  if (!elements.panel.hidden) await elements.start.handlers.click();
+  await pageChecks();
+  assert.doesNotMatch(elements.trouble.textContent, /on its side/);
+  Object.assign(stage, { clientWidth: 390, clientHeight: 844 });
+  await pageChecks();
+  assert.doesNotMatch(elements.trouble.textContent, /on its side/, 'a narrow window of a laptop');
+  touch.matches = true;
+  await pageChecks();
+  assert.match(elements.trouble.textContent, /^Turn your phone on its side\./);
+  Object.assign(stage, { clientWidth: 844, clientHeight: 390 });
+  await pageChecks();
+  assert.doesNotMatch(elements.trouble.textContent, /on its side/);
+  Object.assign(stage, { clientWidth, clientHeight });
+  touch.matches = false;
+  assert.equal(navigator.audioSession.type, 'playback');
+
+  const count = locks.length;
+  documentHandlers.visibilitychange(); // the page is seen again: the browser had let the screen go
+  await pageChecks();
+  assert.equal(locks.length, count + 1);
+  cameraTrack.unplug();
+  assert.ok(locks.at(-1).released, 'the screen may turn off once nobody plays');
 });

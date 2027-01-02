@@ -21,6 +21,8 @@ Without npm, run `python3 -m http.server 8000 --bind 127.0.0.1` instead of `npm 
 
 Sit about 60 cm from the camera in good light, with your whole hands in the picture. Plug a laptop in: on battery the sound comes later. Bluetooth headphones also make it late.
 
+It also works on a phone: turn it on its side and stand it up at chest height. A phone opens the camera only on a page with `https`, so put the files on a web server that has it.
+
 The video stays on your device.
 
 ## Tests

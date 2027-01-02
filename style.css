@@ -19,6 +19,7 @@ body {
 #stage {
   position: relative;
   height: 100vh;
+  height: 100dvh; /* without the bars of a phone's browser */
   overflow: hidden;
 }
 
@@ -36,6 +37,10 @@ body {
   opacity: 0.1; /* the dark stage: the same as DIM in light.js */
 }
 .playing #video { visibility: hidden; } /* light.js paints it */
+/* An iPhone may stop giving the pictures of a video that is hidden. */
+@supports (-webkit-touch-callout: none) {
+  .playing #video { visibility: visible; opacity: 0; }
+}
 
 #top {
   position: absolute;
@@ -159,6 +164,10 @@ button:disabled { opacity: 0.45; cursor: default; }
 @media (max-width: 700px) {
   #top { flex-direction: column-reverse; align-items: stretch; gap: 8px; }
   #trouble { font-size: 14px; }
+}
+
+@media not (pointer: coarse) {
+  .phone { display: none; }
 }
 
 /* A low window needs its height for the text. */

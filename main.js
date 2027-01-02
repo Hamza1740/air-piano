@@ -5,10 +5,11 @@ import { Calm, Light, waitingHands } from './light.js';
 import { TrackingWatch } from './watch.js';
 
 const addressOf = (file) => new URL(file, import.meta.url).href;
-const LOAD_LIMIT_MS = 30_000;
+const LOAD_LIMIT_MS = 120_000; // a phone may fetch the 22 MB of the tracker over a slow connection
 const CONTROLS_MS = 3000; // the controls fade this long after the start or the last mouse movement
 const SLOW_OUTPUT_MS = 100; // headphones without a cable take longer than this
 const NOTICE_MS = 6000;
+const MAX_DENSITY = 2; // phones have up to 3 pixels to a point, too many to paint for every picture
 const ANSWER_LIMIT_MS = 3000; // a tracker that has a picture for longer than this hangs,
 const FIRST_ANSWER_LIMIT_MS = 10_000; // but the first one takes a while
 const SWEPT_S = 0.35; // in free play a key that a swipe has left fades with this time constant, like a string let go gently
@@ -18,6 +19,7 @@ const panel = $('panel'), message = $('message'), startButton = $('start'), slid
 const trouble = $('trouble'), free = $('free');
 
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)'); // may change while the page is open
+const touch = matchMedia('(pointer: coarse)'); // a phone or a tablet
 const fingerKeys = new FingerKeys(), calm = new Calm();
 const watch = new TrackingWatch();
 // What plays: {note, place, raised, at}, with the place and the row of the hand that struck it, and when by the sound's clock.
@@ -31,6 +33,7 @@ let tracking = false; // whether the tracker is busy with an earlier one,
 let arrivedAt = 0, deadline = 0; // when that arrived, and when the tracker must be done with it
 let answered = false; // whether this tracker has given an answer yet
 let watchTimer, controlsTimer;
+let screenLock; // keeps the screen on: nobody touches it while playing
 let notice = ''; // something to know once, for a while
 
 /** An error whose message is written for the person at the piano. */
@@ -44,7 +47,7 @@ const CAMERA_ERRORS = {
 
 async function openCamera() {
   if (!navigator.mediaDevices) {
-    throw new UserError('The browser only allows the camera on a secure page. Open this page through http://localhost.');
+    throw new UserError('The browser only allows the camera on a secure page. Open this page with https, or through http://localhost.');
   }
   try {
     stream = await navigator.mediaDevices.getUserMedia({
@@ -71,8 +74,8 @@ async function loadTracker() {
   let timer;
   try {
     await new Promise((resolve, reject) => {
-      const failed = () => reject(new UserError('The hand tracking model could not load. Check that the local server is still running, then try again.'));
-      timer = setTimeout(() => reject(new UserError('Loading hand tracking took too long, so the camera was turned off. Check that the local server is still running, then try again.')), LOAD_LIMIT_MS);
+      const failed = () => reject(new UserError('The hand tracking model could not load. Check the connection, then try again.'));
+      timer = setTimeout(() => reject(new UserError('Loading hand tracking took too long, so the camera was turned off. Check the connection, then try again.')), LOAD_LIMIT_MS);
       worker.onerror = failed;
       worker.onmessage = ({ data }) => (data.ready ? resolve() : failed());
       worker.postMessage({ folder: addressOf('vendor/mediapipe') });
@@ -106,15 +109,39 @@ function trackerStopped() {
   stop('Hand tracking stopped working. Try again.');
 }
 
+/** Lets a phone show the page on its whole screen, lying on its side. */
+async function fillScreen() {
+  if (!touch.matches) return;
+  try {
+    await document.documentElement.requestFullscreen({ navigationUI: 'hide' });
+    await screen.orientation.lock('landscape');
+  } catch {
+    // Not every phone allows it, such as the iPhone. `showTrouble` then asks the player to turn it.
+  }
+}
+
+async function keepScreenOn() {
+  try {
+    const lock = await navigator.wakeLock?.request('screen');
+    if (stream) screenLock = lock;
+    else lock?.release();
+  } catch (error) {
+    console.warn('The screen may turn off while playing.', error);
+  }
+}
+
 async function start() {
   startButton.disabled = true;
   let opened;
   try {
+    fillScreen(); // not awaited: it may be refused
+    if (navigator.audioSession) navigator.audioSession.type = 'playback'; // or the iPhone's silent switch mutes the piano
     audio ??= new AudioContext({ latencyHint: 0 });
     audio.resume();
     say('Waiting for the camera…');
     await openCamera();
     opened = stream;
+    audio.resume(); // an iPhone may pause the sound when the camera opens
     say('Loading hand tracking…');
     tracker ??= await loadTracker();
     say('Tuning the piano…');
@@ -127,6 +154,7 @@ async function start() {
     say('');
     stage.classList.add('playing');
     wakeControls();
+    keepScreenOn();
     watch.start(performance.now());
     watchTimer = setInterval(showTrouble, 250);
     watchCamera(stream).catch((error) => {
@@ -151,6 +179,8 @@ function stop(reason) {
   trouble.textContent = '';
   stream?.getTracks().forEach((track) => track.stop());
   stream = undefined;
+  screenLock?.release();
+  screenLock = undefined;
   video.srcObject = null;
   for (const { note } of [...held.values(), ...ringing.values()]) synth.release(note);
   held.clear();
@@ -190,11 +220,13 @@ function say(text, isError = false) {
 function showTrouble() {
   if (tracking && !document.hidden && performance.now() > deadline) return trackerStopped();
   const { noHand, slow, low, late } = watch.problems(performance.now());
+  const upright = touch.matches && stage.clientHeight > stage.clientWidth;
   const text = [
+    upright && 'Turn your phone on its side.',
     noHand && 'No hand seen. Show your whole hand, palm included. If it is close to the camera, move back.',
     slow && 'Tracking is too slow to play reliably. Add more light, close other programs, or turn on graphics acceleration in the browser settings.',
     low && 'Your wrists are below the picture. Raise your hands, or tilt the screen back.',
-    late && 'The sound comes a little late. Close other programs, and plug the laptop in if it runs on battery.',
+    late && 'The sound comes a little late. Close other programs, and plug the device in if it runs on battery.',
     notice,
   ].filter(Boolean).join(' ');
   if (trouble.textContent !== text) trouble.textContent = text;
@@ -203,7 +235,7 @@ function showTrouble() {
 /** Says once if the speakers or headphones make the sound late. */
 function checkOutput() {
   if (!((audio.outputLatency || 0) * 1000 > SLOW_OUTPUT_MS)) return;
-  notice = 'Your headphones or speakers make the sound late. Use the laptop\u2019s speakers, or headphones with a cable.';
+  notice = 'Your headphones or speakers make the sound late. Use the built-in speakers, or headphones with a cable.';
   setTimeout(() => { notice = ''; }, NOTICE_MS);
 }
 
@@ -328,7 +360,7 @@ function show({ type, finger, key, speed, unseen }, left, hands, now) {
 }
 
 function resize() {
-  light.resize(stage.clientWidth, stage.clientHeight, devicePixelRatio);
+  light.resize(stage.clientWidth, stage.clientHeight, Math.min(devicePixelRatio, MAX_DENSITY));
 }
 
 function setSensitivity() {
@@ -346,11 +378,14 @@ startButton.addEventListener('click', start);
 slider.addEventListener('input', setSensitivity);
 for (const choice of [free, $('full')]) choice.addEventListener('change', setPiano);
 addEventListener('resize', resize);
-addEventListener('pointermove', wakeControls);
+for (const type of ['pointermove', 'pointerdown']) addEventListener(type, wakeControls);
 // No frames arrive while the page is hidden; that is not slow tracking.
 document.addEventListener('visibilitychange', () => {
   watch.restart(performance.now());
   setDeadline();
+  if (document.hidden || !stream) return;
+  audio.resume(); // phones pause the sound and let the screen go when the page is left
+  keepScreenOn();
 });
 setSensitivity();
 setPiano();
